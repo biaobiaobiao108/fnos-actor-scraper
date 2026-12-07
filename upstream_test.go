@@ -52,6 +52,38 @@ func TestRequestLimiterOverlapsRequestsWithinGlobalBudget(t *testing.T) {
 	t.Logf("40 个请求耗时 %s，在途峰值 %d", elapsed.Round(time.Millisecond), atomic.LoadInt32(&maxInFlight))
 }
 
+func TestHostLimitsProtectRiskSensitiveSources(t *testing.T) {
+	cdn := defaultHostLimits("raw.githubusercontent.com")
+	javdb := defaultHostLimits("javdb570.com")
+	wiki := defaultHostLimits("www.wikidata.org")
+	if cdn.maxInFlight <= javdb.maxInFlight || cdn.interval >= javdb.interval {
+		t.Fatalf("图片 CDN 应比 JavDB 宽松：cdn=%+v javdb=%+v", cdn, javdb)
+	}
+	if javdb.maxInFlight != 1 || javdb.interval < 2*time.Second {
+		t.Fatalf("JavDB 应保持单请求和至少 2 秒间隔：%+v", javdb)
+	}
+	if wiki.maxInFlight != 1 || wiki.interval < time.Second {
+		t.Fatalf("Wikimedia 应保持单请求和至少 1 秒间隔：%+v", wiki)
+	}
+}
+
+func TestRequestLimiterAppliesPerHostBudget(t *testing.T) {
+	limiter := newRequestLimiterWithHosts(time.Millisecond, 8, func(string) upstreamHostLimits {
+		return upstreamHostLimits{interval: 25 * time.Millisecond, maxInFlight: 1}
+	})
+	started := time.Now()
+	for range 3 {
+		release, err := limiter.acquire(context.Background(), "slow.example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+	}
+	if elapsed := time.Since(started); elapsed < 45*time.Millisecond {
+		t.Fatalf("同一主机的请求没有被间隔开：%s", elapsed)
+	}
+}
+
 func TestUpstreamPauseStillBlocksRequestsUntilReset(t *testing.T) {
 	requests := 0
 	upstream := &Upstream{client: &http.Client{Transport: gfriendsRoundTripper(func(r *http.Request) (*http.Response, error) {

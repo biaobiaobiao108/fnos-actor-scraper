@@ -85,7 +85,7 @@ ghcr.io/biaobiaobiao108/fnos-actor-scraper:latest
    | `FNOS_PASSWORD` | 使用账号密码时必填 | 上述账号密码。只保存在 NAS 的 `.env` 中。 |
    | `FNOS_TOKEN` | 可选 | 当前有效的飞牛 API 会话 token。程序设置此项时优先用 token；若收到 HTTP 401，配置了用户名密码时会自动重新登录并重试一次。未设置时则用账号密码登录；只提供 token 时过期需手动更新。 |
    | `UPSTREAM_DELAY_MS` | 否 | 全公网上游请求的最小启动间隔，默认 `20` 毫秒；仍受全局在途上限约束。遇到 403/429 时调大，避免频繁请求。 |
-| `UPSTREAM_CONCURRENCY` | 否 | 全公网上游同时在途请求上限，默认 `16`，范围 1–64。调大前请确认内存与来源承受能力。 |
+| `UPSTREAM_CONCURRENCY` | 否 | 全公网上游同时在途请求上限，默认 `8`，范围 1–64。调大前请确认内存与来源承受能力。 |
 | `PORTRAIT_CONCURRENCY` | 否 | 同时解码/缩放头像的数量，默认 `4`，范围 1–8；用于限制图片处理的峰值内存。 |
    | `JAVDB_BASE_URL` | 否 | JavDB 可访问镜像的 HTTPS 基础地址，默认 `https://javdb570.com`。只接受公网 HTTPS 地址；镜像更换时在 `.env` 中调整。 |
    | `GOMEMLIMIT` | 否 | Go 运行时内存目标，默认 `128MiB`；Compose 容器硬限制是 `768m`。 |
@@ -207,7 +207,13 @@ docker compose run --rm fnactor --actor '三上悠亚' --overwrite --apply
 
 ## 限流与内存
 
-所有公网来源请求和头像下载仍共用全局请求队列，但队列不再阻塞等待：默认每 20 毫秒最多启动一个请求，同时在途请求最多 16 个；演员任务并发默认为 16，最高为 32。多个请求可以重叠执行，慢请求不会卡住其他演员；`UPSTREAM_DELAY_MS` 和 `UPSTREAM_CONCURRENCY` 可分别调整启动间隔和在途上限。上游响应体限制为 16 MiB；头像下载限制为 10 MiB、800 万像素，处理后的 JPEG 限制为 4 MiB。
+所有公网来源请求和头像下载仍共用全局请求队列，但队列不再阻塞等待：默认每 20 毫秒最多启动一个请求，同时在途请求最多 8 个；演员任务并发默认为 16，最高为 32。演员并发只是等待网络的工作线程数，真正发往同一来源的请求另有按主机限速：
+
+- Gfriends 图片 CDN（`raw.githubusercontent.com`、`cdn.jsdelivr.net`、`jdbstatic.com`）：最多 4 个在途，约每 50 毫秒启动一次。
+- Wikidata / Wikimedia：最多 1 个在途，每 1 秒启动一次。
+- JavDB 及其他未知 HTML 来源：保持旧版保守节奏，最多 1 个在途，每 2 秒启动一次。
+
+因此提高演员并发不会让 JavDB 同时收到多个请求。`UPSTREAM_DELAY_MS` 和 `UPSTREAM_CONCURRENCY` 只调整全局上限，不能取消按主机预算。上游响应体限制为 16 MiB；头像下载限制为 10 MiB、800 万像素，处理后的 JPEG 限制为 4 MiB。
 
 程序只为真正缺失的字段查询来源：例如只缺头像时不会为简介请求 Wikidata，只缺简介时不会为头像请求 JavDB。处理过的头像按来源 URL 缓存在 `/config/portraits`，有效期为 30 天；重复运行、失败重试和监控复查会直接复用，不再重新下载、解码和缩放。`--refresh` 或 `--probe` 会绕过该缓存，删除 `/config/portraits` 也能立即重建。
 

@@ -48,12 +48,13 @@ var nonPublicIPPrefixes = []netip.Prefix{
 
 const (
 	defaultUpstreamDelayMS  = 20
-	defaultUpstreamInFlight = 16
+	defaultUpstreamInFlight = 8
 )
 
 // Upstream 仍然使用全局限流：任意两次请求启动之间至少间隔 delay，
 // 同时在途请求数有硬上限。区别是等待发生在请求之间而不是锁内，
 // 因此多个请求可以重叠执行，慢请求不会阻塞其他来源。
+// 除全局预算外，每个来源主机还有独立预算，避免对风控敏感的站点猛冲。
 type Upstream struct {
 	client  *http.Client
 	limiter *requestLimiter
@@ -61,31 +62,108 @@ type Upstream struct {
 	paused  error
 }
 
-// requestLimiter 以“预约启动时间”的方式实现全局限速。
+type upstreamHostLimits struct {
+	interval    time.Duration
+	maxInFlight int
+}
+
+// defaultHostLimits 按来源类型区分节奏：
+// 图片 CDN 可以快一些；JavDB 等未知 HTML 来源沿用保守的 2 秒/单请求；
+// Wikimedia API 使用较低的并发，避免触发站点限流。
+func defaultHostLimits(host string) upstreamHostLimits {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	switch {
+	case host == "raw.githubusercontent.com", host == "cdn.jsdelivr.net",
+		host == "jdbstatic.com", strings.HasSuffix(host, ".jdbstatic.com"):
+		return upstreamHostLimits{interval: 50 * time.Millisecond, maxInFlight: 4}
+	case host == "wikidata.org", strings.HasSuffix(host, ".wikidata.org"),
+		host == "wikimedia.org", strings.HasSuffix(host, ".wikimedia.org"):
+		return upstreamHostLimits{interval: time.Second, maxInFlight: 1}
+	default:
+		// JavDB 镜像及其他 HTML 来源：维持旧版 2 秒串行节奏。
+		return upstreamHostLimits{interval: 2 * time.Second, maxInFlight: 1}
+	}
+}
+
+// requestLimiter 以“预约启动时间”的方式实现全局和按主机的限速。
 // 锁只保护预约和计数，不覆盖网络 IO，所以并发请求可以同时进行。
 type requestLimiter struct {
 	interval    time.Duration
 	maxInFlight int
+	hostLimits  func(string) upstreamHostLimits
 
 	mu       sync.Mutex
 	inFlight int
 	next     time.Time
+	hosts    map[string]*hostState
 	changed  chan struct{}
 }
 
+type hostState struct {
+	limits   upstreamHostLimits
+	inFlight int
+	next     time.Time
+}
+
 func newRequestLimiter(interval time.Duration, maxInFlight int) *requestLimiter {
+	return newRequestLimiterWithHosts(interval, maxInFlight, defaultHostLimits)
+}
+
+func newRequestLimiterWithHosts(interval time.Duration, maxInFlight int, hostLimits func(string) upstreamHostLimits) *requestLimiter {
 	if interval < 0 {
 		interval = 0
 	}
 	if maxInFlight < 1 {
 		maxInFlight = 1
 	}
-	return &requestLimiter{interval: interval, maxInFlight: maxInFlight, changed: make(chan struct{})}
+	if hostLimits == nil {
+		hostLimits = func(string) upstreamHostLimits { return upstreamHostLimits{} }
+	}
+	return &requestLimiter{
+		interval:    interval,
+		maxInFlight: maxInFlight,
+		hostLimits:  hostLimits,
+		hosts:       make(map[string]*hostState),
+		changed:     make(chan struct{}),
+	}
 }
 
-func (limiter *requestLimiter) acquire(ctx context.Context) (func(), error) {
+func (limiter *requestLimiter) acquire(ctx context.Context, hosts ...string) (func(), error) {
+	host := ""
+	if len(hosts) > 0 {
+		host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hosts[0]), "."))
+	}
+	var state *hostState
+	if host != "" {
+		limiter.mu.Lock()
+		state = limiter.hosts[host]
+		if state == nil {
+			state = &hostState{limits: limiter.hostLimits(host)}
+			limiter.hosts[host] = state
+		}
+		limiter.mu.Unlock()
+	}
 	for {
 		limiter.mu.Lock()
+		if state != nil {
+			if state.inFlight >= state.limits.maxInFlight {
+				changed := limiter.changed
+				limiter.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-changed:
+				}
+				continue
+			}
+			if wait := time.Until(state.next); wait > 0 {
+				limiter.mu.Unlock()
+				if err := pause(ctx, wait); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
 		if limiter.inFlight >= limiter.maxInFlight {
 			changed := limiter.changed
 			limiter.mu.Unlock()
@@ -103,22 +181,31 @@ func (limiter *requestLimiter) acquire(ctx context.Context) (func(), error) {
 		}
 		limiter.next = start.Add(limiter.interval)
 		limiter.inFlight++
+		if state != nil {
+			state.next = start.Add(state.limits.interval)
+			state.inFlight++
+		}
 		limiter.mu.Unlock()
 
 		if wait := time.Until(start); wait > 0 {
 			if err := pause(ctx, wait); err != nil {
-				limiter.release()
+				limiter.release(host)
 				return nil, err
 			}
 		}
 		var once sync.Once
-		return func() { once.Do(limiter.release) }, nil
+		return func() { once.Do(func() { limiter.release(host) }) }, nil
 	}
 }
 
-func (limiter *requestLimiter) release() {
+func (limiter *requestLimiter) release(host string) {
 	limiter.mu.Lock()
 	limiter.inFlight--
+	if host != "" {
+		if state := limiter.hosts[host]; state != nil && state.inFlight > 0 {
+			state.inFlight--
+		}
+	}
 	close(limiter.changed)
 	limiter.changed = make(chan struct{})
 	limiter.mu.Unlock()
@@ -268,7 +355,7 @@ func (u *Upstream) Get(ctx context.Context, target string, headers map[string]st
 		}
 		var release func()
 		if u.limiter != nil {
-			release, err = u.limiter.acquire(ctx)
+			release, err = u.limiter.acquire(ctx, targetURL.Hostname())
 			if err != nil {
 				return nil, err
 			}
