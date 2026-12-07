@@ -259,6 +259,9 @@ func (client *FnOSClient) SearchPeople(ctx context.Context, keyword string) ([]F
 	}
 	var people []FnPerson
 	if err := json.Unmarshal(result, &people); err == nil {
+		if len(people) >= 50 {
+			return nil, fmt.Errorf("FnOS 人物搜索结果可能被分页截断，无法确认姓名唯一")
+		}
 		return people, nil
 	}
 	var wrapper map[string]json.RawMessage
@@ -272,6 +275,9 @@ func (client *FnOSClient) SearchPeople(ctx context.Context, keyword string) ([]F
 			}
 			if err := json.Unmarshal(raw, &people); err != nil {
 				return nil, fmt.Errorf("解析 FnOS 人物搜索响应字段 %q 失败：%w", key, err)
+			}
+			if len(people) >= 50 {
+				return nil, fmt.Errorf("FnOS 人物搜索结果可能被分页截断，无法确认姓名唯一")
 			}
 			return people, nil
 		}
@@ -289,9 +295,14 @@ func (client *FnOSClient) GetEditDetail(ctx context.Context, guid string) (FnPer
 	if err := json.Unmarshal(payload, &fields); err != nil || fields == nil {
 		return FnPerson{}, fmt.Errorf("FnOS 编辑详情响应不是 JSON 对象")
 	}
-	for _, field := range []string{"guid", "trim_id", "is_official", "biography_locked", "profile_path_locked"} {
+	for _, field := range []string{"guid", "trim_id", "is_official", "name", "name_locked", "biography_locked", "profile_path_locked"} {
 		value, exists := fields[field]
 		if !exists || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return FnPerson{}, fmt.Errorf("FnOS 编辑详情响应缺少必需字段 %q；请核对 FnOS API 版本", field)
+		}
+	}
+	for _, field := range []string{"biography", "profile_path"} {
+		if _, exists := fields[field]; !exists {
 			return FnPerson{}, fmt.Errorf("FnOS 编辑详情响应缺少必需字段 %q；请核对 FnOS API 版本", field)
 		}
 	}

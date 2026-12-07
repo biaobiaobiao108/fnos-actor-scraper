@@ -294,17 +294,13 @@ func processActor(ctx context.Context, client *FnOSClient, providers *ProviderSe
 		return nil
 	}
 	var matches []FnPerson
-	if item.person != nil {
-		matches = []FnPerson{*item.person}
-	} else {
-		found, err := client.SearchPeople(ctx, name)
-		if err != nil {
-			return fmt.Errorf("%s 搜索飞牛演员失败：%w", name, err)
-		}
-		for _, p := range found {
-			if exactNameMatch(p, name) {
-				matches = append(matches, p)
-			}
+	found, err := client.SearchPeople(ctx, name)
+	if err != nil {
+		return fmt.Errorf("%s 搜索飞牛演员失败：%w", name, err)
+	}
+	for _, p := range found {
+		if exactNameMatch(p, name) {
+			matches = append(matches, p)
 		}
 	}
 	if len(matches) == 0 {
@@ -313,6 +309,10 @@ func processActor(ctx context.Context, client *FnOSClient, providers *ProviderSe
 	}
 	if len(matches) > 1 {
 		fmt.Printf("  [SKIP] 找到 %d 个同名档案，无法安全判断目标\n", len(matches))
+		return nil
+	}
+	if item.person != nil && matches[0].GUID != item.person.GUID {
+		fmt.Println("  [SKIP] 同名搜索结果与数据库档案不一致")
 		return nil
 	}
 	requestedGUID := matches[0].GUID
@@ -378,6 +378,14 @@ func processActor(ctx context.Context, client *FnOSClient, providers *ProviderSe
 			break
 		}
 		if len(image) == 0 {
+			if retryErr == nil || !isBatchPauseError(retryErr) {
+				image, imageSource, err = providers.fetchFallbackPortrait(ctx, name, item.lookupAliases, profile, o.cache, o.refresh)
+				if retryErr == nil && err != nil {
+					retryErr = err
+				}
+			}
+		}
+		if len(image) == 0 {
 			canImage = false
 			fmt.Println("  [SKIP] 所有头像来源均处理失败，跳过头像")
 			if !canBio {
@@ -410,7 +418,40 @@ func processActor(ctx context.Context, client *FnOSClient, providers *ProviderSe
 		if canBio {
 			biography = &profile.Biography
 		}
-		if err := client.SaveProfile(ctx, detail, name, biography, profilePath); err != nil {
+		found, err := client.SearchPeople(ctx, name)
+		if err != nil {
+			return fmt.Errorf("%s 保存前搜索飞牛档案失败：%w", name, err)
+		}
+		matches := 0
+		for _, person := range found {
+			if exactNameMatch(person, name) {
+				matches++
+				if person.GUID != requestedGUID {
+					return fmt.Errorf("%s 保存前同名档案已变化", name)
+				}
+			}
+		}
+		if matches != 1 {
+			return fmt.Errorf("%s 保存前无法确认唯一同名档案", name)
+		}
+		latest, err := client.GetEditDetail(ctx, requestedGUID)
+		if err != nil {
+			return fmt.Errorf("%s 保存前复核飞牛档案失败：%w", name, err)
+		}
+		if !isLocalPerson(latest) || latest.TrimID != detail.TrimID || latest.Name != detail.Name || latest.OriginalName != detail.OriginalName {
+			return fmt.Errorf("%s 保存前档案身份或保护状态已变化", name)
+		}
+		if latest.BiographyLocked || !o.overwrite && strings.TrimSpace(latest.Biography) != "" {
+			biography = nil
+		}
+		if latest.ProfilePathLocked || !o.overwrite && strings.TrimSpace(latest.ProfilePath) != "" {
+			profilePath = nil
+		}
+		if biography == nil && profilePath == nil {
+			fmt.Println("  [SKIP] 保存前复核发现字段已填写或锁定")
+			return retryErr
+		}
+		if err := client.SaveProfile(ctx, latest, name, biography, profilePath); err != nil {
 			return err
 		}
 		fmt.Println("  [OK] 已写入飞牛演员档案")
@@ -578,7 +619,15 @@ func probe(ctx context.Context, name string, o options) error {
 			break
 		}
 		if !found {
-			fmt.Println("所有头像来源均失败；单张头像错误不会终止批量任务")
+			portrait, source, err := providers.fetchFallbackPortrait(ctx, name, nil, profile, o.cache, true)
+			if err != nil {
+				return err
+			}
+			if len(portrait) > 0 {
+				fmt.Printf("头像处理成功，使用来源 %s：JPEG %d 字节\n", source, len(portrait))
+			} else {
+				fmt.Println("所有头像来源均失败；单张头像错误不会终止批量任务")
+			}
 		}
 	}
 	var stats runtime.MemStats

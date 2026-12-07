@@ -32,7 +32,7 @@ fnactor [--actor NAME | --root DIR | --watch] [--db FILE] [--cache DIR] [--limit
 | `--watch-interval DURATION` | `1m` | 监控轮询间隔，范围 `10s` 到 `24h` |
 | `--help` | — | 显示帮助信息 |
 
-Docker 镜像无参数启动时只显示用法并保持空闲，不会自动批量扫描。在容器终端运行 `fnactor --limit 20` 才开始预览；显式添加 `--apply` 才会写入飞牛。数据库批量模式会跳过纯数字名称记录，因为在线来源按演员姓名检索；watch 模式静默忽略纯数字名称，空轮次会输出“=^._.^= [IDLE] 本轮检查完成，没有需要处理的新增或待重试演员。”常见流程日志使用 `[SCAN]`、`[ACTOR]`、`[OK]`、`[SKIP]`、`[WARN]`、`[RETRY]` 等纯文本状态标记，并用空行分隔主要区块。头像按 Gfriends、JavDB、Wikidata 的优先级逐个尝试并支持按需跳过已就绪次级来源；JavDB 仅在演员名/别名精确匹配且头像不是占位图时提供头像。简介来自 Wikidata。Minnano-AV 因持续返回 HTTP 403 已移除。
+Docker 镜像无参数启动时只显示用法并保持空闲，不会自动批量扫描。在容器终端运行 `fnactor --limit 20` 才开始预览；显式添加 `--apply` 才会写入飞牛。数据库批量模式会跳过纯数字名称记录，因为在线来源按演员姓名检索；watch 模式静默忽略纯数字名称，空轮次会输出“=^._.^= [IDLE] 本轮检查完成，没有需要处理的新增或待重试演员。”常见流程日志使用 `[SCAN]`、`[ACTOR]`、`[OK]`、`[SKIP]`、`[WARN]`、`[RETRY]` 等纯文本状态标记，并用空行分隔主要区块。头像按 Gfriends、JavDB、Wikidata 的优先级逐个尝试；已取得的候选全部处理失败时按需查询次级来源；JavDB 仅在演员名/别名精确匹配且头像不是占位图时提供头像。简介来自 Wikidata。Minnano-AV 因持续返回 HTTP 403 已移除。
 
 日文姓名候选依次包含飞牛显示名称、`person.original_name`、用户配置的已确认别名、简体转繁体、繁体转日文新字体。转换只生成汉字字形候选，不推测假名读音；使用 `--probe` 时终端显示正在尝试的候选名。候选名称只用于上游查询，不参与飞牛档案匹配。
 
@@ -146,11 +146,11 @@ volumes:
 | `POST /v/api/v1/user/loginByPassword?channel=v2` | 优先使用的飞牛用户登录接口；发送 `username`、SHA-256 十六进制密码摘要和 `app_name=trimemedia-web` |
 | `POST /v/api/v1/login` | 兼容旧版飞牛登录；仅当 v2 接口明确返回 `Invalid Params` 时调用，发送用户名、原始密码和 `app_name=trimemedia-web`，取得会话 token 后继续 API 调用 |
 | `POST /v/api/v1/person/search` | 按名称查找 person |
-| `POST /v/api/v1/person/getEditDetail` | 读取档案、官方标记和字段锁定信息；要求响应含匹配的 `guid`、`trim_id`、`is_official`、`biography_locked`、`profile_path_locked`。没有外部身份时 `tmdb_id`、`imdb_id` 可省略或为 `null` |
+| `POST /v/api/v1/person/getEditDetail` | 读取档案、官方标记和字段锁定信息；要求响应含匹配的 `guid`、`trim_id`、`is_official`、`name`、`name_locked`、`biography`、`profile_path`、`biography_locked`、`profile_path_locked`；简介和头像字段可为 `null`。没有外部身份时 `tmdb_id`、`imdb_id` 可省略或为 `null` |
 | `POST /v/api/v1/image/temp/upload` | 上传 multipart 头像，字段为 `file` 和 `image_type=poster`，取得临时图片标识 |
 | `POST /v/api/v1/person/saveEditDetail` | 保存中央演员档案 |
 
-接口参数和响应以当前飞牛前端实现为准；它们不是公开稳定 API。人物搜索必须返回数组或已知数组包装结构，未知 JSON 形状会报错，不会当成“无匹配”。详情响应缺少上述必需字段或返回 GUID 与请求目标不同，程序会明确报错停止；`tmdb_id`、`imdb_id` 是可选外部身份字段，缺省时按无对应身份处理。姓名只用于初次搜索并筛选唯一档案；读取详情后以请求目标 GUID 确认档案身份，避免字体差异造成误拒绝。程序必须在保存前重新校验档案保护状态。升级后若请求失败，应核对新版前端调用，不要绕过 API 写数据库。
+接口参数和响应以当前飞牛前端实现为准；它们不是公开稳定 API。人物搜索必须返回数组或已知数组包装结构，未知 JSON 形状会报错，不会当成“无匹配”；返回 50 条时因可能存在分页截断而拒绝处理。数据库候选也需通过唯一同名检查并核对 GUID。详情响应缺少上述必需字段或返回 GUID 与请求目标不同，程序会明确报错停止；`tmdb_id`、`imdb_id` 是可选外部身份字段，缺省时按无对应身份处理。姓名只用于初次搜索并筛选唯一档案；读取详情后以请求目标 GUID 确认档案身份，避免字体差异造成误拒绝。保存前再次搜索并读取详情，重新确认身份、锁定状态和字段内容；复核与保存之间仍存在 API 并发修改窗口。升级后若请求失败，应核对新版前端调用，不要绕过 API 写数据库。
 
 在线资料来源包括 Gfriends、JavDB 和 Wikidata。JavDB 的演员搜索卡片可返回独立演员头像，详情页主要是作品列表；本项目只使用精确匹配演员别名后的卡片头像，并忽略 `actor_unknow` 占位图。结构化接口使用 Go 标准库 JSON/XML。头像只从允许的 HTTPS 来源下载，通过格式、字节数和像素数检查后再上传。MDC-NG 还使用 Graphis 作为优先图片源；其演员日志显示 Graphis 对部分演员可用、对其他演员无结果。Graphis 条款限制未经书面许可的自动化采集，因此本项目不直接抓取 Graphis；头像覆盖优先使用 Gfriends/JavDB，Wikidata 作为补充。MDC-NG 公开仓库未包含后端源码，Graphis 的请求实现无法从公开代码核验。
 

@@ -119,6 +119,49 @@ func (service *ProviderService) ScrapeWithAliasesNeeded(ctx context.Context, nam
 	return merged, nil
 }
 
+func (service *ProviderService) fetchFallbackPortrait(ctx context.Context, name string, aliases []string, previous *ActorProfile, cache string, refresh bool) ([]byte, string, error) {
+	seen := make(map[string]bool)
+	for _, candidate := range portraitCandidates(previous) {
+		seen[candidate.URL] = true
+	}
+	var retryErr error
+	for _, lookupName := range service.lookupNames(name, aliases...) {
+		for _, source := range []struct {
+			name string
+			run  func(context.Context, *Upstream, string) (*ActorProfile, error)
+		}{{"JavDB", scrapeJavDB}, {"Wikidata", scrapeWikidata}} {
+			profile, err := source.run(ctx, service.upstream, lookupName)
+			if err != nil {
+				fmt.Printf("%s 的来源 %s 查询失败：%v\n", name, source.name, err)
+				if isBatchPauseError(err) {
+					return nil, "", err
+				}
+				if retryErr == nil && isRetryableUpstreamError(err) {
+					retryErr = err
+				}
+			}
+			for _, candidate := range portraitCandidates(profile) {
+				if seen[candidate.URL] {
+					continue
+				}
+				seen[candidate.URL] = true
+				image, err := fetchPortrait(ctx, service.upstream, candidate.URL, cache, refresh)
+				if err == nil {
+					return image, source.name, nil
+				}
+				fmt.Printf("  来源 %s 的头像处理失败：%v\n", source.name, err)
+				if isBatchPauseError(err) {
+					return nil, "", err
+				}
+				if retryErr == nil && isRetryableUpstreamError(err) {
+					retryErr = err
+				}
+			}
+		}
+	}
+	return nil, "", retryErr
+}
+
 func profileSatisfiesNeeds(profile *ActorProfile, needs scrapeNeeds) bool {
 	if profile == nil {
 		return false
