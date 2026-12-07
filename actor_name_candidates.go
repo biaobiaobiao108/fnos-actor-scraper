@@ -15,13 +15,15 @@ import (
 	"github.com/yanmingcao/opencc-go/pkg/embeddata"
 )
 
-const actorMatchingVersion = "3"
+const actorMatchingVersion = "4"
 
 // 用户映射是明确确认的姓名对应；不从相似度推断人物。
 func (service *ProviderService) loadNameAliases() error {
 	file, err := os.Open(filepath.Join(service.cacheDir, "actor-aliases.json"))
 	if os.IsNotExist(err) {
 		service.nameAliases = nil
+		service.lookupCache = sync.Map{}
+		service.revisionCache = sync.Map{}
 		return nil
 	}
 	if err != nil {
@@ -59,22 +61,37 @@ func (service *ProviderService) loadNameAliases() error {
 		aliases[key] = values
 	}
 	service.nameAliases = aliases
+	// 配置变化后名称候选和检索版本缓存必须失效。
+	service.lookupCache = sync.Map{}
+	service.revisionCache = sync.Map{}
 	return nil
 }
 
 func (service *ProviderService) lookupNames(name string, additional ...string) []string {
-	additional = append([]string(nil), additional...)
-	seeds := append([]string{name}, additional...)
-	for _, seed := range seeds {
-		additional = append(additional, service.nameAliases[normalizeName(seed)]...)
+	key := name + "\x00" + strings.Join(additional, "\x00")
+	if cached, ok := service.lookupCache.Load(key); ok {
+		return cached.([]string)
 	}
-	return actorLookupNames(name, additional...)
+	extra := append([]string(nil), additional...)
+	seeds := append([]string{name}, extra...)
+	for _, seed := range seeds {
+		extra = append(extra, service.nameAliases[normalizeName(seed)]...)
+	}
+	names := actorLookupNames(name, extra...)
+	service.lookupCache.Store(key, names)
+	return names
 }
 
 func (service *ProviderService) lookupRevision(name string, additional ...string) string {
+	key := name + "\x00" + strings.Join(additional, "\x00")
+	if cached, ok := service.revisionCache.Load(key); ok {
+		return cached.(string)
+	}
 	data, _ := json.Marshal(service.lookupNames(name, additional...))
 	sum := sha256.Sum256(append([]byte(actorMatchingVersion+":"+gfriendsIndexVersion+":"), data...))
-	return hex.EncodeToString(sum[:])
+	revision := hex.EncodeToString(sum[:])
+	service.revisionCache.Store(key, revision)
+	return revision
 }
 
 var (

@@ -11,6 +11,9 @@ type ActorProfile struct {
 	Birthday        string              `json:"birthday,omitempty"`
 	SourceURLs      []string            `json:"sourceUrls"`
 	SourceNames     []string            `json:"sourceNames"`
+	// 记录这份结果是否真的针对对应字段查询过来源，用于区分“查过但没找到”和“本次没有查”。
+	SearchedImage     bool `json:"searchedImage,omitempty"`
+	SearchedBiography bool `json:"searchedBiography,omitempty"`
 }
 
 type PortraitCandidate struct {

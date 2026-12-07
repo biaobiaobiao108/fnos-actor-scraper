@@ -60,7 +60,7 @@ func TestScrapeOneNameUsesWikidataAsBiographySource(t *testing.T) {
 	defer service.Close()
 
 	// Gfriends 提供头像后跳过 JavDB，Wikidata 补充缺失的简介。
-	profile, err := service.scrapeOneName(context.Background(), "有头像演员")
+	profile, err := service.scrapeOneName(context.Background(), "有头像演员", fullScrapeNeeds)
 	if err != nil {
 		t.Fatalf("scrapeOneName 失败：%v", err)
 	}
@@ -82,7 +82,7 @@ func TestScrapeOneNameUsesWikidataAsBiographySource(t *testing.T) {
 	atomic.StoreInt32(&wikipediaCalls, 0)
 	atomic.StoreInt32(&wikidataCalls, 0)
 
-	_, _ = service.scrapeOneName(context.Background(), "无头像缺简介演员")
+	_, _ = service.scrapeOneName(context.Background(), "无头像缺简介演员", fullScrapeNeeds)
 	if atomic.LoadInt32(&javdbCalls) == 0 {
 		t.Fatal("Gfriends 无头像时应尝试 JavDB，但未调用")
 	}
@@ -91,6 +91,48 @@ func TestScrapeOneNameUsesWikidataAsBiographySource(t *testing.T) {
 	}
 	if atomic.LoadInt32(&wikipediaCalls) != 0 {
 		t.Fatalf("不应请求 Wikipedia，但调用了 %d 次", wikipediaCalls)
+	}
+}
+
+func TestScrapeOnlyBiographySkipsImageProviders(t *testing.T) {
+	var javdbCalls int32
+	var wikidataCalls int32
+	mockTransport := gfriendsRoundTripper(func(r *http.Request) (*http.Response, error) {
+		urlStr := r.URL.String()
+		switch {
+		case strings.Contains(urlStr, "/search?f=actor"):
+			atomic.AddInt32(&javdbCalls, 1)
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`<html></html>`)), Request: r}, nil
+		case strings.Contains(urlStr, "wikidata.org"):
+			atomic.AddInt32(&wikidataCalls, 1)
+			body := `{"search":[{"id":"Q1","label":"只缺简介","aliases":[]}]}`
+			if strings.Contains(urlStr, "Special:EntityData/Q1.json") {
+				body = `{"entities":{"Q1":{"descriptions":{"zh":{"value":"简介内容"}},"aliases":{},"claims":{}}}}`
+			}
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		default:
+			return &http.Response{StatusCode: 404, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`not found`)), Request: r}, nil
+		}
+	})
+	upstream := &Upstream{client: &http.Client{Transport: mockTransport}}
+	service := NewProviderService(upstream, t.TempDir(), false)
+	defer service.Close()
+
+	profile, err := service.scrapeOneName(context.Background(), "只缺简介", scrapeNeeds{image: false, biography: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile == nil || profile.Biography != "简介内容" {
+		t.Fatalf("未取得简介：%+v", profile)
+	}
+	if atomic.LoadInt32(&javdbCalls) != 0 {
+		t.Fatalf("只需要简介时不应查询 JavDB，实际 %d 次", javdbCalls)
+	}
+	if atomic.LoadInt32(&wikidataCalls) == 0 {
+		t.Fatal("缺少简介时应查询 Wikidata")
+	}
+	if !profile.SearchedBiography || profile.SearchedImage {
+		t.Fatalf("字段查询标记错误：%+v", profile)
 	}
 }
 

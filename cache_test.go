@@ -37,7 +37,7 @@ func TestCacheRevisionAndIncompleteExpiry(t *testing.T) {
 	if err := os.WriteFile(cachePath, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	profile, err := cachedScrape(context.Background(), service, "テスト", nil, dir, false)
+	profile, err := cachedScrape(context.Background(), service, "テスト", nil, dir, false, fullScrapeNeeds)
 	if err != nil || profile == nil || profile.Biography != "" || requests == 0 {
 		t.Fatalf("旧缓存未失效：%+v err=%v requests=%d", profile, err, requests)
 	}
@@ -45,7 +45,7 @@ func TestCacheRevisionAndIncompleteExpiry(t *testing.T) {
 		t.Fatal("新缓存未保存检索版本")
 	}
 	requests = 0
-	if _, err := cachedScrape(context.Background(), service, "テスト", nil, dir, false); err != nil {
+	if _, err := cachedScrape(context.Background(), service, "テスト", nil, dir, false, fullScrapeNeeds); err != nil {
 		t.Fatal(err)
 	}
 	if requests != 0 {
@@ -55,7 +55,7 @@ func TestCacheRevisionAndIncompleteExpiry(t *testing.T) {
 	if err := os.Chtimes(cachePath, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cachedScrape(context.Background(), service, "テスト", nil, dir, false); err != nil {
+	if _, err := cachedScrape(context.Background(), service, "テスト", nil, dir, false, fullScrapeNeeds); err != nil {
 		t.Fatal(err)
 	}
 	if requests == 0 {

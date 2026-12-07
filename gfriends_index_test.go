@@ -246,6 +246,8 @@ func TestGfriendsLongRunningRefreshAndFailureRecovery(t *testing.T) {
 		t.Fatal("空下载树覆盖了健康缓存")
 	}
 	status, responseBody = http.StatusOK, string(data)
+	// 403 会暂停当前批次；监控的下一轮或调用方显式恢复后才允许继续请求。
+	upstream.ResetPause()
 	expireGfriendsCheck(service)
 	if _, err := service.loadGfriendsIndex(ctx); err != nil {
 		t.Fatalf("暂时失败后无法恢复：%v", err)

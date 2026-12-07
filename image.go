@@ -3,12 +3,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"image"
 	"image/color"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	_ "golang.org/x/image/webp"
 	_ "image/gif"
@@ -19,11 +25,80 @@ import (
 const maxImageDownload int64 = 10 << 20
 const maxImageOutput = 4 << 20
 const maxImagePixels int64 = 8_000_000
+const portraitCacheVersion = "v1"
+const portraitCacheTTL = 30 * 24 * time.Hour
 
-func fetchPortrait(ctx context.Context, upstream *Upstream, address string) ([]byte, error) {
+// 头像解码会临时占用数倍于文件的像素内存。演员任务可以并发，
+// 但图像处理单独限流，避免并发把峰值内存推高到容器硬限制。
+var portraitSlots = make(chan struct{}, portraitConcurrency())
+
+func portraitConcurrency() int {
+	value := 4
+	if parsed, err := strconv.Atoi(strings.TrimSpace(getenv("PORTRAIT_CONCURRENCY", "4"))); err == nil {
+		value = parsed
+	}
+	if value < 1 {
+		value = 1
+	}
+	if value > 8 {
+		value = 8
+	}
+	return value
+}
+
+func portraitCachePath(cacheDir, address string) string {
+	if strings.TrimSpace(cacheDir) == "" {
+		return ""
+	}
+	key := fmt.Sprintf("portrait:%s:640x960:q88:%s", portraitCacheVersion, address)
+	sum := sha256.Sum256([]byte(key))
+	return filepath.Join(cacheDir, "portraits", hex.EncodeToString(sum[:])+".jpg")
+}
+
+func readPortraitCache(path string) ([]byte, bool) {
+	if path == "" {
+		return nil, false
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() <= 0 || info.Size() > maxImageOutput || time.Since(info.ModTime()) >= portraitCacheTTL {
+		return nil, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 || int64(len(data)) > maxImageOutput {
+		return nil, false
+	}
+	if _, err := jpeg.DecodeConfig(bytes.NewReader(data)); err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
+func writePortraitCache(path string, data []byte) {
+	if path == "" || len(data) == 0 || int64(len(data)) > maxImageOutput {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return
+	}
+	_ = writeFileAtomic(path, data, 0o640)
+}
+
+func fetchPortrait(ctx context.Context, upstream *Upstream, address, cacheDir string, refresh bool) ([]byte, error) {
 	target, err := url.Parse(address)
 	if err != nil || target.Scheme != "https" || target.Hostname() == "" || !isPublicHost(target.Hostname()) {
 		return nil, fmt.Errorf("头像地址必须是公网 HTTPS 地址")
+	}
+	cachePath := portraitCachePath(cacheDir, target.String())
+	if !refresh {
+		if cached, ok := readPortraitCache(cachePath); ok {
+			return cached, nil
+		}
+	}
+	select {
+	case portraitSlots <- struct{}{}:
+		defer func() { <-portraitSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 	body, err := upstream.Get(ctx, target.String(), map[string]string{"Accept": "image/*"}, maxImageDownload)
 	if err != nil {
@@ -49,7 +124,9 @@ func fetchPortrait(ctx context.Context, upstream *Upstream, address string) ([]b
 	if output.Len() > maxImageOutput {
 		return nil, fmt.Errorf("处理后的头像仍超过飞牛 4 MiB 上传限制")
 	}
-	return output.Bytes(), nil
+	result := output.Bytes()
+	writePortraitCache(cachePath, result)
+	return result, nil
 }
 
 func cropResize(source image.Image, width, height int) *image.NRGBA {

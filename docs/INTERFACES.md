@@ -23,12 +23,12 @@ fnactor [--actor NAME | --root DIR | --watch] [--db FILE] [--cache DIR] [--limit
 | `--db FILE` | `FNOS_DB_PATH` 或 `/fnos-db/trimmedia.db` | 默认批量输入的飞牛影视数据库文件 |
 | `--cache DIR` | `CACHE_DIR` 或 `/config` | 在线来源缓存目录，建议持久化 |
 | `--limit N` | `0` | 限制本次处理人数；`0` 表示不限制 |
-| `--concurrency N` | `1` | 演员任务并发；范围 1–2 |
+| `--concurrency N` | `16` | 演员任务并发；范围 1–32，watch 轮次内同样生效 |
 | `--refresh` | 关闭 | 忽略资料来源缓存并重新查询 |
 | `--probe` | 关闭 | 需要 `--actor`；抓取在线资料并处理头像，不登录、不写飞牛 |
 | `--apply` | 关闭 | 实际调用飞牛 API 保存资料；缺省为预览 |
 | `--overwrite` | 关闭 | 覆盖已有的本地未锁定字段；必须与 `--apply` 配合 |
-| `--watch` | 关闭 | 持续监控演员库；首次全库扫描并只补缺失字段，必须与 `--apply` 配合，且不能和 `--actor`、`--root`、`--probe`、`--limit`、`--overwrite` 同用；顺序处理 |
+| `--watch` | 关闭 | 持续监控演员库；首次全库扫描并只补缺失字段，必须与 `--apply` 配合，且不能和 `--actor`、`--root`、`--probe`、`--limit`、`--overwrite` 同用；轮次内按 `--concurrency` 并发处理 |
 | `--watch-interval DURATION` | `1m` | 监控轮询间隔，范围 `10s` 到 `24h` |
 | `--help` | — | 显示帮助信息 |
 
@@ -87,7 +87,9 @@ docker compose --profile watch stop fnactor-watch
 | `CACHE_DIR` | 否 | 在线来源缓存根目录，默认 `/config` |
 | `FNOS_DB_DIR` | Compose 部署需要 | 主机上包含 `trimmedia.db`、WAL 和 SHM 文件的数据库目录 |
 | `CACHE_HOST_DIR` | Compose 部署需要 | 主机上持久化 `/config` 内容的可写目录 |
-| `UPSTREAM_DELAY_MS` | 否 | 公网上游最小请求间隔，默认 2000 毫秒；请求仍经过全局串行队列 |
+| `UPSTREAM_DELAY_MS` | 否 | 公网上游全局最小启动间隔，默认 20 毫秒 |
+| `UPSTREAM_CONCURRENCY` | 否 | 公网上游同时在途请求上限，默认 16，范围 1–64 |
+| `PORTRAIT_CONCURRENCY` | 否 | 同时解码/缩放头像的数量，默认 4，范围 1–8 |
 | `JAVDB_BASE_URL` | 否 | JavDB 公网 HTTPS 镜像基础地址，默认 `https://javdb570.com`；不接受查询参数或片段 |
 | `HTTP_PROXY` / `http_proxy` | 否 | 公网来源 HTTP 代理 |
 | `HTTPS_PROXY` / `https_proxy` | 否 | 公网来源 HTTPS 代理 |
@@ -121,7 +123,7 @@ volumes:
 
 ## 上游速率和重试
 
-在线资料查询和头像下载共用一个串行队列，默认两次公网请求间至少 2 秒；演员处理并发默认 1，最高 2。因此提高演员并发不会让多个上游请求同时发出。包含响应处理时间后，实际速度通常更慢。
+在线资料查询和头像下载共用一个全局队列：默认每 20 毫秒最多启动一个请求，同时在途请求最多 16 个；演员处理并发默认 16，最高 32。请求可以重叠执行，但启动频率和在途数量始终受全局限制，提高演员并发不会绕过限速。只缺某个字段时只查询对应来源；处理后的头像按 URL 缓存在 `/config/portraits`，复用时不产生公网请求。
 
 429、常见 5xx 和临时网络问题最多重试两次（共三次请求），遵守 `Retry-After` 且单次等待最多 60 秒。最终收到 403/429 后，单次批次停止处理后续演员；watch 记录当前演员失败并结束本轮，等该演员重试到期后继续。错误响应体最多读取 512 字节后丢弃，不会记录到日志；日志中的上游 URL 会移除查询参数。来源资料缓存单项超过 1 MiB 时跳过缓存写入，当前处理仍可继续。Gfriends 文件树 JSON 最大嵌套深度为 256，超限时本次重建失败并保留已有健康索引。避免对全库盲目使用 `--refresh`，这会使已缓存演员重新请求在线来源。
 
@@ -129,8 +131,9 @@ volumes:
 
 - 通用上游响应上限 16 MiB，必须流式计数并在超限时停止读取。
 - 头像文件最多 10 MiB，图像最多 8,000,000 像素，处理后 JPEG 最多 4 MiB。
-- 图片按单张处理，转换为 640×960 JPEG。下载、解码或尺寸失败时跳过当前候选并尝试下一来源；全部失败才跳过头像。如果简介可用仍可写入简介，并继续下一位演员。飞牛 API 登录、读取或保存失败仍应记录错误；监控会保留失败演员以便后续轮询重试。
-- Go `GOMEMLIMIT=128MiB` 是运行时内存目标；Compose `mem_limit: 768m` 是容器 cgroup 上限。缓存与并发必须有界，二者都不能替代逐张处理和及时释放大型 buffer。
+- 头像默认最多同时处理 4 张（`PORTRAIT_CONCURRENCY`），转换为 640×960 JPEG。下载、解码或尺寸失败时跳过当前候选并尝试下一来源；全部失败才跳过头像。如果简介可用仍可写入简介，并继续下一位演员。飞牛 API 登录、读取或保存失败仍应记录错误；监控会保留失败演员以便后续轮询重试。
+- 处理后的头像缓存在 `/config/portraits`，有效期 30 天；命中缓存直接返回成品，跳过下载、解码和缩放。`--refresh` 或 `--probe` 强制重新获取。
+- Go `GOMEMLIMIT=128MiB` 是运行时内存目标；Compose `mem_limit: 768m` 是容器 cgroup 上限。缓存与并发必须有界，二者都不能替代图像处理配额和及时释放大型 buffer。
 - 使用 `docker stats fnactor` 监控实际 NAS 内存占用；发生容器 OOM 时，先降低并发并定位未受限的响应体或图像缓冲，再考虑调整容器限制。
 
 ## 飞牛 API 与在线来源
@@ -160,4 +163,4 @@ volumes:
 - **出现 403/429**：当前单次批次或 watch 轮次会停止；等待重试后可调高 `UPSTREAM_DELAY_MS`。
 - **头像失败**：检查来源图片链接、下载大小/格式/像素限制和 FnOS 上传权限。
 - **官方/在线人物被跳过**：这是预期保护行为，覆盖选项不会解除保护。
-- **内存偏高**：用 `docker stats fnactor` 观测；确认并发不超过 2，图片逐张处理，响应体与缓存都有界。
+- **内存偏高**：用 `docker stats fnactor` 观测；降低 `--concurrency`、`UPSTREAM_CONCURRENCY` 或 `PORTRAIT_CONCURRENCY`，响应体与缓存都有界。

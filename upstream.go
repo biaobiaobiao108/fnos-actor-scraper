@@ -46,12 +46,82 @@ var nonPublicIPPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("3fff::/20"),
 }
 
+const (
+	defaultUpstreamDelayMS  = 20
+	defaultUpstreamInFlight = 16
+)
+
+// Upstream 仍然使用全局限流：任意两次请求启动之间至少间隔 delay，
+// 同时在途请求数有硬上限。区别是等待发生在请求之间而不是锁内，
+// 因此多个请求可以重叠执行，慢请求不会阻塞其他来源。
 type Upstream struct {
-	client *http.Client
-	mu     sync.Mutex
-	last   time.Time
-	delay  time.Duration
-	paused error
+	client  *http.Client
+	limiter *requestLimiter
+	mu      sync.Mutex
+	paused  error
+}
+
+// requestLimiter 以“预约启动时间”的方式实现全局限速。
+// 锁只保护预约和计数，不覆盖网络 IO，所以并发请求可以同时进行。
+type requestLimiter struct {
+	interval    time.Duration
+	maxInFlight int
+
+	mu       sync.Mutex
+	inFlight int
+	next     time.Time
+	changed  chan struct{}
+}
+
+func newRequestLimiter(interval time.Duration, maxInFlight int) *requestLimiter {
+	if interval < 0 {
+		interval = 0
+	}
+	if maxInFlight < 1 {
+		maxInFlight = 1
+	}
+	return &requestLimiter{interval: interval, maxInFlight: maxInFlight, changed: make(chan struct{})}
+}
+
+func (limiter *requestLimiter) acquire(ctx context.Context) (func(), error) {
+	for {
+		limiter.mu.Lock()
+		if limiter.inFlight >= limiter.maxInFlight {
+			changed := limiter.changed
+			limiter.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-changed:
+			}
+			continue
+		}
+		now := time.Now()
+		start := limiter.next
+		if start.Before(now) {
+			start = now
+		}
+		limiter.next = start.Add(limiter.interval)
+		limiter.inFlight++
+		limiter.mu.Unlock()
+
+		if wait := time.Until(start); wait > 0 {
+			if err := pause(ctx, wait); err != nil {
+				limiter.release()
+				return nil, err
+			}
+		}
+		var once sync.Once
+		return func() { once.Do(limiter.release) }, nil
+	}
+}
+
+func (limiter *requestLimiter) release() {
+	limiter.mu.Lock()
+	limiter.inFlight--
+	close(limiter.changed)
+	limiter.changed = make(chan struct{})
+	limiter.mu.Unlock()
 }
 
 type upstreamHTTPError struct {
@@ -82,7 +152,12 @@ func (err *upstreamRequestError) Error() string {
 
 func (err *upstreamRequestError) Unwrap() error { return err.err }
 
-type upstreamTargetHostKey struct{}
+type upstreamDialTarget struct {
+	host  string
+	addrs []netip.Addr
+}
+
+type upstreamDialTargetKey struct{}
 
 func isBatchPauseError(err error) bool {
 	var pause interface{ PauseBatch() bool }
@@ -104,71 +179,110 @@ func isRetryableUpstreamError(err error) bool {
 }
 
 func NewUpstream() *Upstream {
-	delay := 2 * time.Second
-	if value, err := strconv.Atoi(strings.TrimSpace(getenv("UPSTREAM_DELAY_MS", "2000"))); err == nil {
-		if value < 500 {
-			value = 500
-		}
-		if value > 60000 {
-			value = 60000
-		}
-		delay = time.Duration(value) * time.Millisecond
-	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 32
+	transport.MaxConnsPerHost = 32
+	transport.IdleConnTimeout = 90 * time.Second
 	dialer := &net.Dialer{Timeout: 25 * time.Second, KeepAlive: 30 * time.Second}
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		targetHost, _ := ctx.Value(upstreamTargetHostKey{}).(string)
+		target, _ := ctx.Value(upstreamDialTargetKey{}).(upstreamDialTarget)
 		dialHost, port, err := net.SplitHostPort(address)
-		if err != nil || targetHost == "" || !sameHostname(targetHost, dialHost) {
+		if err != nil || target.host == "" || !sameHostname(target.host, dialHost) || len(target.addrs) == 0 {
 			return dialer.DialContext(ctx, network, address)
 		}
-		return dialPublicHost(ctx, dialer, network, port, targetHost)
+		return dialPublicAddresses(ctx, dialer, network, port, target.addrs)
 	}
 	client := &http.Client{Transport: transport, Timeout: 25 * time.Second}
 	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return fmt.Errorf("上游重定向次数过多")
 		}
-		if err := validatePublicURL(request.Context(), request.URL); err != nil {
+		addresses, err := resolvePublicURL(request.Context(), request.URL)
+		if err != nil {
 			return fmt.Errorf("上游重定向目标不安全：%w", err)
 		}
-		*request = *request.WithContext(context.WithValue(request.Context(), upstreamTargetHostKey{}, request.URL.Hostname()))
+		target := upstreamDialTarget{host: request.URL.Hostname(), addrs: addresses}
+		*request = *request.WithContext(context.WithValue(request.Context(), upstreamDialTargetKey{}, target))
 		return nil
 	}
-	return &Upstream{client: client, delay: delay}
+	return &Upstream{client: client, limiter: newRequestLimiter(upstreamDelay(), upstreamInFlight())}
+}
+
+func upstreamDelay() time.Duration {
+	value := defaultUpstreamDelayMS
+	if parsed, err := strconv.Atoi(strings.TrimSpace(getenv("UPSTREAM_DELAY_MS", strconv.Itoa(defaultUpstreamDelayMS)))); err == nil {
+		value = parsed
+	}
+	if value < 5 {
+		value = 5
+	}
+	if value > 60000 {
+		value = 60000
+	}
+	return time.Duration(value) * time.Millisecond
+}
+
+func upstreamInFlight() int {
+	value := defaultUpstreamInFlight
+	if parsed, err := strconv.Atoi(strings.TrimSpace(getenv("UPSTREAM_CONCURRENCY", strconv.Itoa(defaultUpstreamInFlight)))); err == nil {
+		value = parsed
+	}
+	if value < 1 {
+		value = 1
+	}
+	if value > 64 {
+		value = 64
+	}
+	return value
+}
+
+func (u *Upstream) pauseError() error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.paused
 }
 
 func (u *Upstream) Get(ctx context.Context, target string, headers map[string]string, limit int64) ([]byte, error) {
 	if limit <= 0 || limit > defaultBodyLimit {
 		limit = defaultBodyLimit
 	}
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.paused != nil {
-		return nil, u.paused
+	if err := u.pauseError(); err != nil {
+		return nil, err
 	}
 	targetURL, err := url.Parse(target)
 	if err != nil {
 		return nil, fmt.Errorf("解析上游 URL 失败")
 	}
-	if err := validatePublicURL(ctx, targetURL); err != nil {
+	addresses, err := resolvePublicURL(ctx, targetURL)
+	if err != nil {
 		return nil, fmt.Errorf("上游地址校验失败（%s）：%w", safeURLForLog(targetURL.String()), err)
 	}
 	target = targetURL.String()
+	dialTarget := upstreamDialTarget{host: targetURL.Hostname(), addrs: addresses}
+	requestContext := context.WithValue(ctx, upstreamDialTargetKey{}, dialTarget)
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		if wait := time.Until(u.last.Add(u.delay)); wait > 0 {
-			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, ctx.Err()
-			case <-timer.C:
-			}
+		if err := u.pauseError(); err != nil {
+			return nil, err
 		}
-		requestContext := context.WithValue(ctx, upstreamTargetHostKey{}, targetURL.Hostname())
+		var release func()
+		if u.limiter != nil {
+			release, err = u.limiter.acquire(ctx)
+			if err != nil {
+				return nil, err
+			}
+			// 排队期间可能已有其他请求触发 403/429，拿到名额后再确认一次。
+			if err := u.pauseError(); err != nil {
+				release()
+				return nil, err
+			}
+		} else {
+			release = func() {}
+		}
 		request, err := http.NewRequestWithContext(requestContext, http.MethodGet, target, nil)
 		if err != nil {
+			release()
 			return nil, fmt.Errorf("构造上游请求失败（%s）", safeURLForLog(target))
 		}
 		for key, value := range headers {
@@ -177,22 +291,23 @@ func (u *Upstream) Get(ctx context.Context, target string, headers map[string]st
 		if request.Header.Get("User-Agent") == "" {
 			request.Header.Set("User-Agent", "FnOS-Actor-Scraper/0.3 (+local media metadata utility)")
 		}
-		response, err := u.client.Do(request)
-		if err != nil {
-			u.last = time.Now()
-			lastErr = err
+		response, requestErr := u.client.Do(request)
+		if requestErr != nil {
+			release()
+			lastErr = requestErr
 			if attempt < 2 {
 				if err := pause(ctx, backoff(attempt)); err != nil {
 					return nil, err
 				}
 				continue
 			}
-			return nil, &upstreamRequestError{target: safeURLForLog(target), err: err}
+			return nil, &upstreamRequestError{target: safeURLForLog(target), err: requestErr}
 		}
 		if isRetryable(response.StatusCode) && attempt < 2 {
 			wait := retryDelay(response, attempt)
+			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 512))
 			response.Body.Close()
-			u.last = time.Now()
+			release()
 			fmt.Printf("上游返回 HTTP %d，等待 %s 后重试\n", response.StatusCode, wait.Round(time.Second))
 			if err := pause(ctx, wait); err != nil {
 				return nil, err
@@ -202,21 +317,23 @@ func (u *Upstream) Get(ctx context.Context, target string, headers map[string]st
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
 			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 512))
 			response.Body.Close()
-			u.last = time.Now()
+			release()
 			httpErr := &upstreamHTTPError{status: response.StatusCode, url: safeURLForLog(target)}
 			if httpErr.PauseBatch() {
+				u.mu.Lock()
 				u.paused = httpErr
+				u.mu.Unlock()
 			}
 			return nil, httpErr
 		}
 		if response.ContentLength > limit {
 			response.Body.Close()
-			u.last = time.Now()
+			release()
 			return nil, fmt.Errorf("上游响应超过 %d 字节限制", limit)
 		}
 		body, readErr := io.ReadAll(io.LimitReader(response.Body, limit+1))
 		response.Body.Close()
-		u.last = time.Now()
+		release()
 		if readErr != nil {
 			return nil, readErr
 		}
@@ -240,12 +357,11 @@ func (u *Upstream) ResetPause() {
 	u.mu.Unlock()
 }
 
-func validatePublicURL(ctx context.Context, target *url.URL) error {
+func resolvePublicURL(ctx context.Context, target *url.URL) ([]netip.Addr, error) {
 	if target == nil || !strings.EqualFold(target.Scheme, "https") || target.Hostname() == "" || target.User != nil || !isPublicHost(target.Hostname()) {
-		return fmt.Errorf("上游地址必须是无用户信息的公网 HTTPS URL")
+		return nil, fmt.Errorf("上游地址必须是无用户信息的公网 HTTPS URL")
 	}
-	_, err := lookupPublicIPs(ctx, target.Hostname())
-	return err
+	return lookupPublicIPs(ctx, target.Hostname())
 }
 
 func lookupPublicIPs(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -289,11 +405,7 @@ func isPublicIP(address netip.Addr) bool {
 	return true
 }
 
-func dialPublicHost(ctx context.Context, dialer *net.Dialer, network, port, host string) (net.Conn, error) {
-	addresses, err := lookupPublicIPs(ctx, host)
-	if err != nil {
-		return nil, err
-	}
+func dialPublicAddresses(ctx context.Context, dialer *net.Dialer, network, port string, addresses []netip.Addr) (net.Conn, error) {
 	var failures []error
 	for _, address := range addresses {
 		connection, err := dialer.DialContext(ctx, network, net.JoinHostPort(address.String(), port))
@@ -301,6 +413,9 @@ func dialPublicHost(ctx context.Context, dialer *net.Dialer, network, port, host
 			return connection, nil
 		}
 		failures = append(failures, err)
+	}
+	if len(failures) == 0 {
+		return nil, fmt.Errorf("目标主机没有可用地址")
 	}
 	return nil, errors.Join(failures...)
 }

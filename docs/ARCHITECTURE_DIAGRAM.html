@@ -108,7 +108,7 @@
         <text class="node-title" x="1578" y="128">collectTasks</text>
         <text class="node-body" x="1578" y="157">构造本轮演员任务列表</text>
         <text class="node-body" x="1578" y="181">watch：首轮全扫；后续按状态过滤</text>
-        <text class="node-body" x="1578" y="205">演员任务并发最多 2</text>
+        <text class="node-body" x="1578" y="205">演员任务并发默认 16 / 最多 32</text>
 
         <path class="connector" d="M375 167H405" stroke="#3566c5" marker-end="url(#arrow-blue)"/>
         <path class="connector" d="M1515 167H1545" stroke="#3566c5" marker-end="url(#arrow-blue)"/>
@@ -206,7 +206,7 @@
 
         <rect class="node" x="1410" y="1030" width="505" height="185" fill="#ffedd5" stroke="#a8520b"/>
         <text class="node-title" x="1433" y="1063">Upstream.Get</text>
-        <text class="node-body" x="1433" y="1092">全局串行 · 默认请求间隔 2 秒</text>
+        <text class="node-body" x="1433" y="1092">全局限速 · 默认 20ms 启动间隔 / 16 在途</text>
         <text class="node-body" x="1433" y="1116">有限重试 · 16 MiB 响应上限</text>
         <text class="node-body" x="1433" y="1140">HTTPS + DNS 公网校验 · 可选代理</text>
         <text class="node-body" x="1433" y="1164">403 / 429 暂停本轮</text>

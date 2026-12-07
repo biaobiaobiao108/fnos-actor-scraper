@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -69,6 +71,10 @@ func processNewActors(ctx context.Context, client *FnOSClient, providers *Provid
 	}
 	dueTasks := make([]task, 0)
 	now := time.Now()
+	states, err := store.LoadStates(ctx)
+	if err != nil {
+		return err
+	}
 	for _, item := range current {
 		key := taskIdentity(item)
 		if key == "" {
@@ -76,11 +82,8 @@ func processNewActors(ctx context.Context, client *FnOSClient, providers *Provid
 		}
 		revision := providers.lookupRevision(item.name, item.lookupAliases...)
 		missing := item.person != nil && item.hasMissingFields
-		due, err := store.ShouldProcess(ctx, key, now, revision, missing)
-		if err != nil {
-			return err
-		}
-		if due {
+		state, found := states[key]
+		if watchStateDue(state, found, revision, missing, now) {
 			dueTasks = append(dueTasks, item)
 		}
 	}
@@ -89,35 +92,96 @@ func processNewActors(ctx context.Context, client *FnOSClient, providers *Provid
 		return nil
 	}
 	fmt.Printf("\n[SCAN] 发现 %d 个待处理或到达重试时间的演员，开始自动处理。\n", len(dueTasks))
+	roundCtx, cancelRound := context.WithCancelCause(ctx)
+	defer cancelRound(nil)
+	jobs := make(chan task)
+	workers := min(o.concurrency, len(dueTasks))
+	if workers < 1 {
+		workers = 1
+	}
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var firstErr error
+	recordError := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
+	var logMu sync.Mutex
+	logLine := func(format string, values ...any) {
+		logMu.Lock()
+		fmt.Fprintf(os.Stderr, format, values...)
+		logMu.Unlock()
+	}
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range jobs {
+				if context.Cause(roundCtx) != nil {
+					continue
+				}
+				revision := providers.lookupRevision(item.name, item.lookupAliases...)
+				err := processActor(roundCtx, client, providers, upstream, item, o)
+				pauseErr := upstream.PauseError()
+				if pauseErr != nil {
+					// 暂停也要记录当前演员状态；用未取消的上下文完成这次写入。
+					stateCtx := context.WithoutCancel(roundCtx)
+					switch {
+					case err == nil:
+						// 暂停前已成功处理完的演员仍记为完成。
+						if stateErr := store.MarkDone(stateCtx, taskIdentity(item), item.name, time.Now(), revision); stateErr != nil {
+							recordError(stateErr)
+						}
+					case errors.Is(err, context.Canceled):
+						// 其他演员触发暂停导致本任务被取消，保留原状态等待下一轮。
+					default:
+						retryAfter, stateErr := store.MarkFailure(stateCtx, taskIdentity(item), item.name, pauseErr, time.Now(), revision)
+						if stateErr != nil {
+							recordError(stateErr)
+						} else {
+							logLine("[RETRY] %s 处理失败，将在 %s 后重试：%v\n", item.name, retryAfter.Round(time.Second), pauseErr)
+						}
+					}
+					cancelRound(pauseErr)
+					continue
+				}
+				if err != nil {
+					if context.Cause(roundCtx) != nil {
+						continue
+					}
+					retryAfter, stateErr := store.MarkFailure(roundCtx, taskIdentity(item), item.name, err, time.Now(), revision)
+					if stateErr != nil {
+						recordError(stateErr)
+						continue
+					}
+					logLine("[RETRY] %s 处理失败，将在 %s 后重试：%v\n", item.name, retryAfter.Round(time.Second), err)
+					continue
+				}
+				if err := store.MarkDone(roundCtx, taskIdentity(item), item.name, time.Now(), revision); err != nil {
+					recordError(err)
+				}
+			}
+		}()
+	}
+dispatch:
 	for _, item := range dueTasks {
-		revision := providers.lookupRevision(item.name, item.lookupAliases...)
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		err := processActor(ctx, client, providers, upstream, item, o)
-		pauseErr := upstream.PauseError()
-		if pauseErr != nil {
-			err = pauseErr
-		}
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			retryAfter, stateErr := store.MarkFailure(ctx, taskIdentity(item), item.name, err, time.Now(), revision)
-			if stateErr != nil {
-				return stateErr
-			}
-			fmt.Fprintf(os.Stderr, "[RETRY] %s 处理失败，将在 %s 后重试：%v\n", item.name, retryAfter.Round(time.Second), err)
-			if pauseErr != nil {
-				return pauseErr
-			}
-			continue
-		}
-		if err := store.MarkDone(ctx, taskIdentity(item), item.name, time.Now(), revision); err != nil {
-			return err
+		select {
+		case jobs <- item:
+		case <-roundCtx.Done():
+			break dispatch
 		}
 	}
-	return nil
+	close(jobs)
+	wg.Wait()
+	if cause := context.Cause(roundCtx); cause != nil {
+		return cause
+	}
+	errMu.Lock()
+	defer errMu.Unlock()
+	return firstErr
 }
 
 func taskIdentity(item task) string {

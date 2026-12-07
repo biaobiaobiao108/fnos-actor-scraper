@@ -30,6 +30,9 @@ type FnOSClient struct {
 func NewFnOSClient(base, username, password, token string) *FnOSClient {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 32
+	transport.IdleConnTimeout = 90 * time.Second
 	return &FnOSClient{base: strings.TrimRight(base, "/") + "/v/api/v1", username: username, password: password, token: token,
 		client: &http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}}
 }

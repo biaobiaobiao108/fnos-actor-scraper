@@ -84,7 +84,9 @@ ghcr.io/biaobiaobiao108/fnos-actor-scraper:latest
    | `FNOS_USERNAME` | 使用账号密码时必填 | 有权限编辑飞牛影视演员资料的飞牛账号。 |
    | `FNOS_PASSWORD` | 使用账号密码时必填 | 上述账号密码。只保存在 NAS 的 `.env` 中。 |
    | `FNOS_TOKEN` | 可选 | 当前有效的飞牛 API 会话 token。程序设置此项时优先用 token；若收到 HTTP 401，配置了用户名密码时会自动重新登录并重试一次。未设置时则用账号密码登录；只提供 token 时过期需手动更新。 |
-   | `UPSTREAM_DELAY_MS` | 否 | 公网上游请求最小间隔，默认 `2000` 毫秒。遇到 403/429 时调大，避免频繁请求。 |
+   | `UPSTREAM_DELAY_MS` | 否 | 全公网上游请求的最小启动间隔，默认 `20` 毫秒；仍受全局在途上限约束。遇到 403/429 时调大，避免频繁请求。 |
+| `UPSTREAM_CONCURRENCY` | 否 | 全公网上游同时在途请求上限，默认 `16`，范围 1–64。调大前请确认内存与来源承受能力。 |
+| `PORTRAIT_CONCURRENCY` | 否 | 同时解码/缩放头像的数量，默认 `4`，范围 1–8；用于限制图片处理的峰值内存。 |
    | `JAVDB_BASE_URL` | 否 | JavDB 可访问镜像的 HTTPS 基础地址，默认 `https://javdb570.com`。只接受公网 HTTPS 地址；镜像更换时在 `.env` 中调整。 |
    | `GOMEMLIMIT` | 否 | Go 运行时内存目标，默认 `128MiB`；Compose 容器硬限制是 `768m`。 |
    | `GOGC` | 否 | Go 垃圾回收目标，默认 `75`。一般保持默认即可。 |
@@ -194,20 +196,22 @@ docker compose run --rm fnactor --actor '三上悠亚' --overwrite --apply
 | `--root DIR` | 只读扫描目录中的 NFO，并按演员名筛选任务；根路径不是目录或不可读时报错，候选按名称排序后应用 `--limit` |
 | `--cache DIR` | 在线资料缓存目录；默认取 `CACHE_DIR` 或 `/config` |
 | `--limit N` | 本次最多处理人数；`0` 表示不限 |
-| `--concurrency N` | 演员任务并发数；默认 1，最高 2 |
+| `--concurrency N` | 演员任务并发数；默认 16，最高 32 |
 | `--refresh` | 忽略在线资料缓存并重新查询来源 |
 | `--probe` | 仅实测来源抓取和头像处理，不登录或写入飞牛；需要 `--actor` |
 | `--apply` | 实际通过飞牛 API 保存资料；缺省仅预览 |
 | `--overwrite` | 覆盖本地档案中已有且未锁定的字段；必须搭配 `--apply` |
-| `--watch` | 持续监控演员库；首次扫描全库并只补缺失字段，需同时使用 `--apply`，不能和单次筛选参数组合 |
+| `--watch` | 持续监控演员库；首次扫描全库并只补缺失字段，需同时使用 `--apply`，不能和单次筛选参数组合；轮次内按 `--concurrency` 并发处理 |
 | `--watch-interval` | 监控轮询周期；默认 `1m`，范围 `10s` 到 `24h` |
 | `--help` | 显示命令帮助 |
 
 ## 限流与内存
 
-程序按顺序访问在线资料来源，并让所有公网来源请求和头像下载共用串行队列，默认请求间隔至少 2 秒。演员任务并发默认为 1，最高为 2。上游响应体限制为 16 MiB；头像下载限制为 10 MiB、800 万像素，处理后的 JPEG 限制为 4 MiB。
+所有公网来源请求和头像下载仍共用全局请求队列，但队列不再阻塞等待：默认每 20 毫秒最多启动一个请求，同时在途请求最多 16 个；演员任务并发默认为 16，最高为 32。多个请求可以重叠执行，慢请求不会卡住其他演员；`UPSTREAM_DELAY_MS` 和 `UPSTREAM_CONCURRENCY` 可分别调整启动间隔和在途上限。上游响应体限制为 16 MiB；头像下载限制为 10 MiB、800 万像素，处理后的 JPEG 限制为 4 MiB。
 
-容器建议配置 `mem_limit: 768m`，Go 运行时使用 `GOMEMLIMIT=128MiB`。Go 运行时内存软上限不等于进程的绝对硬限制；容器 cgroup 限制仍是最终边界。可通过 `docker stats fnactor` 观察真实任务峰值。批量读取演员库时只保留身份字段和头像/简介是否已有内容，不将完整简介留在任务列表；头像按单张下载、校验、解码和转换，最多 800 万像素。
+程序只为真正缺失的字段查询来源：例如只缺头像时不会为简介请求 Wikidata，只缺简介时不会为头像请求 JavDB。处理过的头像按来源 URL 缓存在 `/config/portraits`，有效期为 30 天；重复运行、失败重试和监控复查会直接复用，不再重新下载、解码和缩放。`--refresh` 或 `--probe` 会绕过该缓存，删除 `/config/portraits` 也能立即重建。
+
+容器建议配置 `mem_limit: 768m`，Go 运行时使用 `GOMEMLIMIT=128MiB`。Go 运行时内存软上限不等于进程的绝对硬限制；容器 cgroup 限制仍是最终边界。可通过 `docker stats fnactor` 观察真实任务峰值。批量读取演员库时只读取字段是否存在，不将完整简介留在任务列表；头像默认最多同时处理 4 张（`PORTRAIT_CONCURRENCY`），单张最多 800 万像素。
 
 429、常见 5xx 和临时网络问题最多进行两次重试（共三次请求），并遵守 `Retry-After`，等待时间最多 60 秒。最终收到 403/429 后，单次批处理停止后续演员；watch 则记录当前演员的重试状态并结束本轮，到达重试时间后再继续。错误响应体最多读取 512 字节后丢弃，不写入日志；日志中的上游 URL 会移除查询参数。恢复后可将 `UPSTREAM_DELAY_MS` 调高后再继续。
 
@@ -221,7 +225,7 @@ docker compose run --rm fnactor --actor '三上悠亚' --overwrite --apply
 - 使用标准库 `net/http`、`encoding/json`、`encoding/xml` 访问结构化资料来源。
 - 使用 `modernc.org/sqlite` 只读访问飞牛影视 `person` 表，并将监控状态保存在独立的 `/config/fnactor-state.db` 数据库中。
 - 使用 `golang.org/x/image/webp` 和标准库 JPEG 解码器处理头像，转换为 640×960 JPEG 后经飞牛 API 上传。
-- 头像按单张处理；下载/解码/尺寸失败会回退到下一来源，全部失败才跳过头像，并保留可写入的简介，不会终止整个批次。监控模式把处理状态、重试次数和下次重试时间保存在 `/config/fnactor-state.db`，首次扫描全库、之后按数据库轮询新记录。
+- 头像默认按 4 张并发处理（`PORTRAIT_CONCURRENCY`）；下载/解码/尺寸失败会回退到下一来源，全部失败才跳过头像，并保留可写入的简介，不会终止整个批次。处理结果缓存在 `/config/portraits`，重复运行和监控复查可直接复用。监控模式把处理状态、重试次数和下次重试时间保存在 `/config/fnactor-state.db`，首次扫描全库、之后按数据库轮询新记录。
 - 在线来源包括 Gfriends、JavDB 和 Wikidata。头像按 Gfriends、JavDB 演员搜索卡片、Wikidata 的优先级逐个尝试，当前候选处理失败会回退到下一来源；简介采用 Wikidata。JavDB 只按精确演员名/别名匹配，不采信占位头像；它不提供可靠简介。缓存存放在 `/config`。
 - 飞牛 API 是其 Web 前端使用的内部接口，飞牛版本升级时可能变化；请求会附带前端客户端标识和签名，版本变化时需对照 NAS 前端资源核验。
 

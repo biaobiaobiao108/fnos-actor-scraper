@@ -96,6 +96,47 @@ CREATE TABLE IF NOT EXISTS watch_actor_state (
 
 func (store *watchStore) Close() error { return store.db.Close() }
 
+type watchActorState struct {
+	status      string
+	nextAttempt int64
+	revision    string
+}
+
+// LoadStates 一次读取全部监控状态，避免每轮对整库演员逐条查询。
+func (store *watchStore) LoadStates(ctx context.Context) (map[string]watchActorState, error) {
+	rows, err := store.db.QueryContext(ctx, "SELECT guid, status, next_attempt_at, matching_revision FROM watch_actor_state")
+	if err != nil {
+		return nil, fmt.Errorf("读取演员监控状态失败：%w", err)
+	}
+	defer rows.Close()
+	states := make(map[string]watchActorState, 1024)
+	for rows.Next() {
+		var guid string
+		var state watchActorState
+		if err := rows.Scan(&guid, &state.status, &state.nextAttempt, &state.revision); err != nil {
+			return nil, fmt.Errorf("读取演员监控状态失败：%w", err)
+		}
+		states[guid] = state
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取演员监控状态失败：%w", err)
+	}
+	return states, nil
+}
+
+func watchStateDue(state watchActorState, found bool, revision string, hasMissingFields bool, now time.Time) bool {
+	if !found {
+		return true
+	}
+	if state.revision != revision {
+		return true
+	}
+	if state.status == "done" && !hasMissingFields || state.nextAttempt > now.Unix() {
+		return false
+	}
+	return true
+}
+
 func (store *watchStore) ShouldProcess(ctx context.Context, guid string, now time.Time, revision string, hasMissingFields bool) (bool, error) {
 	var status string
 	var previousRevision string

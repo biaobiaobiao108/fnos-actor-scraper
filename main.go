@@ -56,7 +56,7 @@ func run() error {
 	args.StringVar(&o.database, "db", getenv("FNOS_DB_PATH", "/fnos-db/trimmedia.db"), "飞牛影视 SQLite 数据库路径")
 	args.StringVar(&o.cache, "cache", getenv("CACHE_DIR", "/config"), "缓存目录")
 	args.IntVar(&o.limit, "limit", 0, "最多处理演员数，0 表示不限")
-	args.IntVar(&o.concurrency, "concurrency", 1, "并发演员数，范围 1 到 2")
+	args.IntVar(&o.concurrency, "concurrency", 16, "并发演员数，范围 1 到 32")
 	args.BoolVar(&o.apply, "apply", false, "将缺失的演员头像/简介写入飞牛")
 	args.BoolVar(&o.overwrite, "overwrite", false, "覆盖已存在字段，必须同时指定 --apply")
 	args.BoolVar(&o.refresh, "refresh", false, "忽略来源缓存并重新查询")
@@ -76,7 +76,7 @@ func run() error {
   --db FILE          数据库路径（默认 FNOS_DB_PATH 或 /fnos-db/trimmedia.db）
   --cache DIR        缓存路径（默认 CACHE_DIR 或 /config）
   --limit N          最多处理 N 个演员，0 表示不限制
-  --concurrency N    演员并发数，默认 1，最大 2
+  --concurrency N    演员并发数，默认 16，最大 32
   --apply            写入飞牛本地演员档案
   --overwrite        覆盖已有头像/简介（仍保护官方、在线和锁定资料）
   --refresh          忽略缓存并重新抓取来源
@@ -85,7 +85,7 @@ func run() error {
   --watch-interval   监控轮询间隔，默认 1m，范围 10s 到 24h
   --help             显示帮助
 
-环境变量：FNOS_URL、FNOS_USERNAME、FNOS_PASSWORD 或 FNOS_TOKEN、FNOS_DB_PATH、UPSTREAM_DELAY_MS、JAVDB_BASE_URL。
+环境变量：FNOS_URL、FNOS_USERNAME、FNOS_PASSWORD 或 FNOS_TOKEN、FNOS_DB_PATH、UPSTREAM_DELAY_MS、UPSTREAM_CONCURRENCY、PORTRAIT_CONCURRENCY、JAVDB_BASE_URL。
 `)
 	}
 	if err := args.Parse(os.Args[1:]); err == flag.ErrHelp {
@@ -103,8 +103,8 @@ func run() error {
 	if o.limit < 0 {
 		return fmt.Errorf("--limit 必须是非负整数")
 	}
-	if o.concurrency < 1 || o.concurrency > 2 {
-		return fmt.Errorf("--concurrency 必须在 1 到 2 之间")
+	if o.concurrency < 1 || o.concurrency > 32 {
+		return fmt.Errorf("--concurrency 必须在 1 到 32 之间")
 	}
 	if o.overwrite && !o.apply {
 		return fmt.Errorf("--overwrite 需要同时指定 --apply")
@@ -133,9 +133,6 @@ func run() error {
 		}
 		if o.actor != "" || o.root != "" || o.probe || o.limit > 0 || o.overwrite {
 			return fmt.Errorf("--watch 不能与 --actor、--root、--probe、--limit 或 --overwrite 同时使用")
-		}
-		if o.concurrency != 1 {
-			return fmt.Errorf("--watch 当前按演员顺序处理，请保持 --concurrency=1")
 		}
 		if o.watchInterval < 10*time.Second || o.watchInterval > 24*time.Hour {
 			return fmt.Errorf("--watch-interval 必须在 10s 到 24h 之间")
@@ -290,6 +287,12 @@ func isNumericActorName(name string) bool {
 func processActor(ctx context.Context, client *FnOSClient, providers *ProviderService, upstream *Upstream, item task, o options) error {
 	name := item.name
 	fmt.Printf("\n--- [ACTOR] %s ---\n", name)
+	// 只有准备写入时才必须调用飞牛 API 复核身份和锁状态。
+	// 数据库已确认头像与简介都存在且本次不覆盖时，直接跳过，避免为整库已完整演员做无意义请求。
+	if item.person != nil && !item.hasMissingFields && !o.overwrite {
+		fmt.Println("  [SKIP] 头像和简介都已存在；默认只补缺失字段")
+		return nil
+	}
 	var matches []FnPerson
 	if item.person != nil {
 		matches = []FnPerson{*item.person}
@@ -331,7 +334,7 @@ func processActor(ctx context.Context, client *FnOSClient, providers *ProviderSe
 		printExistingFieldSkip(detail, hasBio, hasImage, o.overwrite)
 		return nil
 	}
-	profile, scrapeErr := cachedScrape(ctx, providers, name, item.lookupAliases, o.cache, o.refresh)
+	profile, scrapeErr := cachedScrape(ctx, providers, name, item.lookupAliases, o.cache, o.refresh, scrapeNeeds{image: canTryImage, biography: canTryBio})
 	if profile == nil || len(portraitCandidates(profile)) == 0 && profile.Biography == "" {
 		wanted := make([]string, 0, 2)
 		if canTryImage {
@@ -363,7 +366,7 @@ func processActor(ctx context.Context, client *FnOSClient, providers *ProviderSe
 	}
 	if canImage {
 		for _, candidate := range portraitCandidates(profile) {
-			image, err = fetchPortrait(ctx, upstream, candidate.URL)
+			image, err = fetchPortrait(ctx, upstream, candidate.URL, o.cache, o.refresh)
 			if err != nil {
 				fmt.Printf("  来源 %s 的头像处理失败，尝试下一来源：%v\n", candidate.Source, err)
 				if retryErr == nil && (isRetryableUpstreamError(err) || isBatchPauseError(err)) {
@@ -493,7 +496,7 @@ func imageBlockReason(detail FnPerson, profile *ActorProfile, exists, overwrite 
 	return ""
 }
 
-func cachedScrape(ctx context.Context, providers *ProviderService, name string, lookupAliases []string, cache string, refresh bool) (*ActorProfile, error) {
+func cachedScrape(ctx context.Context, providers *ProviderService, name string, lookupAliases []string, cache string, refresh bool, needs scrapeNeeds) (*ActorProfile, error) {
 	revision := providers.lookupRevision(name, lookupAliases...)
 	sum := sha256.Sum256([]byte(name))
 	file := filepath.Join(cache, "actors", hex.EncodeToString(sum[:])+".json")
@@ -504,14 +507,16 @@ func cachedScrape(ctx context.Context, providers *ProviderService, name string, 
 				var p ActorProfile
 				if json.Unmarshal(data, &p) == nil && p.LookupRevision == revision && normalizeName(p.Name) == normalizeName(name) && (len(p.ImageCandidates) > 0 || strings.TrimSpace(p.ImageURL) == "") {
 					cachedProfile = &p
-					if hasPortraitAndBiography(&p) || time.Since(info.ModTime()) < 7*24*time.Hour {
+					// 完整资料可复用 30 天；部分资料只复用 7 天，
+					// 但前提是所需字段确实查询过，避免把“没查过”误当成“没找到”。
+					if hasPortraitAndBiography(&p) || (profileSearchedNeeds(&p, needs) && time.Since(info.ModTime()) < 7*24*time.Hour) {
 						return &p, nil
 					}
 				}
 			}
 		}
 	}
-	profile, err := providers.ScrapeWithAliases(ctx, name, lookupAliases...)
+	profile, err := providers.ScrapeWithAliasesNeeded(ctx, name, needs, lookupAliases...)
 	if cachedProfile != nil {
 		profile = mergeActorProfiles(name, cachedProfile, profile)
 	}
@@ -559,7 +564,8 @@ func probe(ctx context.Context, name string, o options) error {
 	} else {
 		found := false
 		for _, candidate := range candidates {
-			portrait, err := fetchPortrait(ctx, upstream, candidate.URL)
+			// 诊断模式始终走真实下载与处理，避免缓存掩盖来源问题。
+			portrait, err := fetchPortrait(ctx, upstream, candidate.URL, o.cache, true)
 			if err != nil {
 				fmt.Printf("来源 %s 头像处理失败，尝试下一来源：%v\n", candidate.Source, err)
 				if isBatchPauseError(err) {

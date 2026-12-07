@@ -51,7 +51,11 @@ func loadLocalPeople(path string) ([]FnPerson, error) {
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("FnOS person 表缺少字段：%s；数据库结构可能已随 FnOS 更新", strings.Join(missing, ", "))
 	}
-	query := `SELECT guid, COALESCE(trim_id,''), COALESCE(tmdb_id,0), COALESCE(imdb_id,''), COALESCE(name,''), COALESCE(original_name,''), COALESCE(biography,''), COALESCE(profile_path,'') FROM person WHERE UPPER(substr(trim_id,1,13))='LOCAL_PERSON_' ORDER BY name COLLATE NOCASE`
+	// 只读取字段是否已有内容，不把整段简介搬进内存；大库扫描时这能显著减少 IO 和驻留内存。
+	query := `SELECT guid, COALESCE(trim_id,''), COALESCE(tmdb_id,0), COALESCE(imdb_id,''), COALESCE(name,''), COALESCE(original_name,''),
+		CASE WHEN TRIM(COALESCE(biography,'')) <> '' THEN 1 ELSE 0 END,
+		CASE WHEN TRIM(COALESCE(profile_path,'')) <> '' THEN 1 ELSE 0 END
+	FROM person WHERE UPPER(substr(trim_id,1,13))='LOCAL_PERSON_' ORDER BY name COLLATE NOCASE`
 	peopleRows, err := db.Query(query)
 	if err != nil {
 		return nil, err
@@ -60,12 +64,12 @@ func loadLocalPeople(path string) ([]FnPerson, error) {
 	people := make([]FnPerson, 0, 256)
 	for peopleRows.Next() {
 		var person FnPerson
-		var biography, profilePath string
-		if err := peopleRows.Scan(&person.GUID, &person.TrimID, &person.TMDBID, &person.IMDBID, &person.Name, &person.OriginalName, &biography, &profilePath); err != nil {
+		var hasBiography, hasProfilePath int
+		if err := peopleRows.Scan(&person.GUID, &person.TrimID, &person.TMDBID, &person.IMDBID, &person.Name, &person.OriginalName, &hasBiography, &hasProfilePath); err != nil {
 			return nil, err
 		}
-		person.hasBiography = strings.TrimSpace(biography) != ""
-		person.hasProfilePath = strings.TrimSpace(profilePath) != ""
+		person.hasBiography = hasBiography != 0
+		person.hasProfilePath = hasProfilePath != 0
 		if strings.HasPrefix(strings.ToUpper(person.TrimID), "LOCAL_PERSON_") && person.TMDBID == 0 && person.IMDBID == "" {
 			people = append(people, person)
 		}

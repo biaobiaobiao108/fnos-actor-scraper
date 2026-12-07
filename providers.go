@@ -24,6 +24,8 @@ type ProviderService struct {
 	indexReady      bool
 	indexDB         *sql.DB
 	nameAliases     map[string][]string
+	lookupCache     sync.Map
+	revisionCache   sync.Map
 	indexChecked    time.Time
 	indexSourceMod  time.Time
 	indexSourceSize int64
@@ -69,11 +71,24 @@ func (service *ProviderService) Close() error {
 	return err
 }
 
+// scrapeNeeds 描述本次真正缺少、需要向来源查询的字段。
+// 只查缺失字段可以避免为已有简介去请求图片来源，或为已有头像去请求简介来源。
+type scrapeNeeds struct {
+	image     bool
+	biography bool
+}
+
+var fullScrapeNeeds = scrapeNeeds{image: true, biography: true}
+
 func (service *ProviderService) Scrape(ctx context.Context, name string) (*ActorProfile, error) {
 	return service.ScrapeWithAliases(ctx, name)
 }
 
 func (service *ProviderService) ScrapeWithAliases(ctx context.Context, name string, additionalNames ...string) (*ActorProfile, error) {
+	return service.ScrapeWithAliasesNeeded(ctx, name, fullScrapeNeeds, additionalNames...)
+}
+
+func (service *ProviderService) ScrapeWithAliasesNeeded(ctx context.Context, name string, needs scrapeNeeds, additionalNames ...string) (*ActorProfile, error) {
 	lookupNames := service.lookupNames(name, additionalNames...)
 	profiles := make([]*ActorProfile, 0, len(lookupNames))
 	var failures []error
@@ -81,7 +96,7 @@ func (service *ProviderService) ScrapeWithAliases(ctx context.Context, name stri
 		if index > 0 {
 			fmt.Printf("%s 未找到完整资料，尝试备用名称：%s\n", name, lookupName)
 		}
-		profile, err := service.scrapeOneName(ctx, lookupName)
+		profile, err := service.scrapeOneName(ctx, lookupName, needs)
 		if profile != nil {
 			profile.Name = name
 			profiles = append(profiles, profile)
@@ -93,7 +108,7 @@ func (service *ProviderService) ScrapeWithAliases(ctx context.Context, name stri
 			break
 		}
 		merged := mergeActorProfiles(name, profiles...)
-		if hasPortraitAndBiography(merged) {
+		if profileSatisfiesNeeds(merged, needs) {
 			break
 		}
 	}
@@ -104,14 +119,49 @@ func (service *ProviderService) ScrapeWithAliases(ctx context.Context, name stri
 	return merged, nil
 }
 
-func hasPortraitAndBiography(profile *ActorProfile) bool {
-	return profile != nil && len(portraitCandidates(profile)) > 0 && strings.TrimSpace(profile.Biography) != ""
+func profileSatisfiesNeeds(profile *ActorProfile, needs scrapeNeeds) bool {
+	if profile == nil {
+		return false
+	}
+	if needs.image && len(portraitCandidates(profile)) == 0 {
+		return false
+	}
+	if needs.biography && strings.TrimSpace(profile.Biography) == "" {
+		return false
+	}
+	return true
 }
 
-func (service *ProviderService) scrapeOneName(ctx context.Context, name string) (*ActorProfile, error) {
+func profileSearchedNeeds(profile *ActorProfile, needs scrapeNeeds) bool {
+	if profile == nil {
+		return false
+	}
+	if needs.image && !profile.SearchedImage {
+		return false
+	}
+	if needs.biography && !profile.SearchedBiography {
+		return false
+	}
+	return true
+}
+
+func hasPortraitAndBiography(profile *ActorProfile) bool {
+	return profileSatisfiesNeeds(profile, fullScrapeNeeds)
+}
+
+func (service *ProviderService) scrapeOneName(ctx context.Context, name string, needs scrapeNeeds) (*ActorProfile, error) {
 	profiles := make([]ActorProfile, 0, 3)
 	var failures []error
 	pauseEncountered := false
+
+	finish := func() *ActorProfile {
+		merged := mergeActorProfiles(name, profilePointers(profiles)...)
+		if merged != nil {
+			merged.SearchedImage = merged.SearchedImage || needs.image
+			merged.SearchedBiography = merged.SearchedBiography || needs.biography
+		}
+		return merged
+	}
 
 	recordProvider := func(providerName string, run func() (*ActorProfile, error)) *ActorProfile {
 		p, err := run()
@@ -126,37 +176,42 @@ func (service *ProviderService) scrapeOneName(ctx context.Context, name string) 
 		return p
 	}
 
-	// 1. Gfriends（本地 SQLite 索引，零公网 HTTP 开销）：头像第一来源
-	recordProvider("Gfriends", func() (*ActorProfile, error) {
-		return service.scrapeGfriends(ctx, name)
-	})
-	if pauseEncountered {
-		return mergeActorProfiles(name, profilePointers(profiles)...), &providerScrapeError{errors: failures}
+	// 1. Gfriends（本地 SQLite 索引，零公网 HTTP 开销）：头像第一来源。
+	// 只需要简介时跳过本地索引查询。
+	if needs.image {
+		recordProvider("Gfriends", func() (*ActorProfile, error) {
+			return service.scrapeGfriends(ctx, name)
+		})
+		if pauseEncountered {
+			return finish(), &providerScrapeError{errors: failures}
+		}
 	}
 
 	merged := mergeActorProfiles(name, profilePointers(profiles)...)
 
 	// 2. JavDB（公网 HTTP）：仅提供头像，不提供简介。
-	// 若 Gfriends 已经命中了头像候选，则无需请求 JavDB，避免不必要的公网延迟与限流。
+	// 已有头像或本次不需要头像时跳过 JavDB。
 	hasImage := merged != nil && len(merged.ImageCandidates) > 0
-	if !hasImage {
+	if needs.image && !hasImage {
 		recordProvider("JavDB", func() (*ActorProfile, error) {
 			return scrapeJavDB(ctx, service.upstream, name)
 		})
 		merged = mergeActorProfiles(name, profilePointers(profiles)...)
 		if pauseEncountered {
-			return merged, &providerScrapeError{errors: failures}
+			return finish(), &providerScrapeError{errors: failures}
 		}
 	}
 
-	// 3. Wikidata（公网 HTTP）：仅在仍缺少头像候选或简介时查询。
-	if !hasPortraitAndBiography(merged) {
+	// 3. Wikidata（公网 HTTP）：只在仍缺所需头像或简介时查询。
+	needImage := needs.image && (merged == nil || len(merged.ImageCandidates) == 0)
+	needBiography := needs.biography && (merged == nil || strings.TrimSpace(merged.Biography) == "")
+	if needImage || needBiography {
 		recordProvider("Wikidata", func() (*ActorProfile, error) {
 			return scrapeWikidata(ctx, service.upstream, name)
 		})
 		merged = mergeActorProfiles(name, profilePointers(profiles)...)
 		if pauseEncountered {
-			return merged, &providerScrapeError{errors: failures}
+			return finish(), &providerScrapeError{errors: failures}
 		}
 	}
 
@@ -166,9 +221,10 @@ func (service *ProviderService) scrapeOneName(ctx context.Context, name string) 
 		}
 		return nil, nil
 	}
+	merged = finish()
 
-	// 若资料已完整（同时包含头像和简介），忽略已被更优来源覆盖的次要来源偶发错误
-	if len(failures) > 0 && (!hasPortraitAndBiography(merged) || pauseEncountered) {
+	// 若所需字段已完整，忽略已被更优来源覆盖的次要来源偶发错误。
+	if len(failures) > 0 && (!profileSatisfiesNeeds(merged, needs) || pauseEncountered) {
 		return merged, &providerScrapeError{errors: failures}
 	}
 	return merged, nil
@@ -220,6 +276,8 @@ func mergeActorProfiles(name string, profiles ...*ActorProfile) *ActorProfile {
 		if merged.Birthday == "" {
 			merged.Birthday = profile.Birthday
 		}
+		merged.SearchedImage = merged.SearchedImage || profile.SearchedImage
+		merged.SearchedBiography = merged.SearchedBiography || profile.SearchedBiography
 	}
 	merged.Aliases, merged.SourceURLs, merged.SourceNames = unique(merged.Aliases), unique(merged.SourceURLs), unique(merged.SourceNames)
 	if len(merged.ImageCandidates) == 0 && strings.TrimSpace(merged.Biography) == "" {
